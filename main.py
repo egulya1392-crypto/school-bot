@@ -80,12 +80,24 @@ def short_subject(name):
         "Литературное чтение": "Лит.чт",
         "Окружающий мир": "Окр.мир",
         "Английский язык": "Англ.яз",
-        "Обществоведение": "Общество",
+        "Обществоведение": "Общ-во",
         "Физкультура": "Физ-ра",
         "Информатика": "Информ",
         "Изобразительное искусство": "ИЗО",
+        "Математика": "Мат",
+        "Алгебра": "Алг",
+        "Геометрия": "Геом",
+        "Физика": "Физ",
+        "Химия": "Хим",
+        "История": "Ист",
+        "География": "Геогр",
+        "Биология": "Био",
+        "Труд": "Труд",
+        "Музыка": "Муз",
+        "Литература": "Лит",
+        "Астрономия": "Астр"
     }
-    return repl.get(name, name[:9])
+    return repl.get(name, name[:7])
 
 # ==========================================
 # ЧЕТВЕРТИ И ДАТЫ
@@ -110,7 +122,6 @@ def date_to_quarter(d):
         s, e = quarter_bounds(q, acad)
         if s <= d <= e:
             return q, acad
-    # Лето — оставляем 4 четверть
     return 4, acad
 
 def get_default_date_for_quarter(q):
@@ -122,12 +133,11 @@ def get_default_date_for_quarter(q):
     return s
 
 def get_week_days(ref_date):
-    """Возвращает 5 дней: Пн–Пт (выходные пропускаются)"""
     monday = ref_date - datetime.timedelta(days=ref_date.weekday())
     return [monday + datetime.timedelta(days=i) for i in range(5)]
 
 # ==========================================
-# TELEGRAM API (JSON)
+# TELEGRAM API
 # ==========================================
 def api_call(method, data=None):
     url = API_URL + method
@@ -171,14 +181,12 @@ def diary_keyboard(chat_id, grade_level, ref_date):
 
     rows = []
 
-    # 1. Выбор четверти (4 кнопки)
     q_row = []
     for q in (1, 2, 3, 4):
         mark = "🟢 " if q == active_q else ""
         q_row.append({"text": f"{mark}{q} чт", "callback_data": f"q_{q}"})
     rows.append(q_row)
 
-    # 2. Навигация по неделям
     prev_date = days[0] - datetime.timedelta(days=7)
     next_date = days[0] + datetime.timedelta(days=7)
     week_range = f"{days[0].strftime('%d.%m')}–{days[-1].strftime('%d.%m')}"
@@ -188,13 +196,11 @@ def diary_keyboard(chat_id, grade_level, ref_date):
         {"text": "➡", "callback_data": f"w_{next_date.isoformat()}"}
     ])
 
-    # 3. Шапка с датами (только будни)
     header = [{"text": "Предмет", "callback_data": "noop"}]
     for d in days:
         header.append({"text": d.strftime("%d.%m"), "callback_data": "noop"})
     rows.append(header)
 
-    # 4. Строки предметов
     for s_idx, subj in enumerate(subjects):
         row = [{"text": short_subject(subj), "callback_data": f"subj_{s_idx}"}]
         for d in days:
@@ -214,7 +220,6 @@ def diary_keyboard(chat_id, grade_level, ref_date):
             row.append({"text": cell_text, "callback_data": f"cell_{s_idx}_{date_str}"})
         rows.append(row)
 
-    # 5. Нижнее меню
     rows.append([
         {"text": "📊 Статистика", "callback_data": "menu_stats"},
         {"text": "📚 Предметы", "callback_data": "menu_subjects"},
@@ -229,9 +234,9 @@ def diary_text(name, grade_level, ref_date):
     return (
         f"📅 Электронный дневник\n"
         f"👤 {name} | 🎓 {grade_level} класс\n"
-        f"🗓 {q} четверть | Неделя: {week_range}\n\n"
-        f"Нажми на клетку, чтобы поставить/удалить оценку.\n"
-        f"Сверху можно выбрать четверть и листать недели."
+        f"🗓 {q} четверть | Неделя: {week_range}\n"
+        f"📖 Рус.яз / Рус.лит / Бел.яз / Бел.лит\n\n"
+        f"Нажми на клетку, чтобы поставить/удалить оценку."
     )
 
 # ==========================================
@@ -329,7 +334,6 @@ def handle_callback(cb):
         return
     name, grade_level, state = prof
 
-    # Выбор класса при регистрации
     if data.startswith("set_grade_"):
         new_grade = int(data.replace("set_grade_", ""))
         cursor.execute("UPDATE profiles SET grade=?, state='ready' WHERE chat_id=?", (new_grade, chat_id))
@@ -341,7 +345,6 @@ def handle_callback(cb):
                      diary_keyboard(chat_id, new_grade, ref_date))
         return
 
-    # Открыть дневник
     if data == "open_diary":
         answer_cb(cb_id)
         ref_date = datetime.date.today()
@@ -350,7 +353,6 @@ def handle_callback(cb):
                      diary_keyboard(chat_id, grade_level, ref_date))
         return
 
-    # Выбор четверти
     if data.startswith("q_"):
         q = int(data.replace("q_", ""))
         answer_cb(cb_id, f"Открываю {q} четверть")
@@ -360,7 +362,6 @@ def handle_callback(cb):
                      diary_keyboard(chat_id, grade_level, ref_date))
         return
 
-    # Листание недель
     if data.startswith("w_"):
         new_ref = datetime.date.fromisoformat(data.replace("w_", ""))
         answer_cb(cb_id)
@@ -369,7 +370,6 @@ def handle_callback(cb):
                      diary_keyboard(chat_id, grade_level, new_ref))
         return
 
-    # Клик по клетке (предмет + дата)
     if data.startswith("cell_"):
         _, s_idx_s, date_str = data.split("_")
         s_idx = int(s_idx_s)
@@ -392,7 +392,6 @@ def handle_callback(cb):
         edit_message(chat_id, message_id, text, {"inline_keyboard": rows})
         return
 
-    # Установить оценку
     if data.startswith("setg_"):
         _, s_idx_s, date_str, val_s = data.split("_")
         s_idx, val = int(s_idx_s), int(val_s)
@@ -410,7 +409,6 @@ def handle_callback(cb):
                      diary_keyboard(chat_id, grade_level, ref_date))
         return
 
-    # Очистить день по предмету
     if data.startswith("delcell_"):
         _, s_idx_s, date_str = data.split("_")
         s_idx = int(s_idx_s)
@@ -425,7 +423,6 @@ def handle_callback(cb):
                      diary_keyboard(chat_id, grade_level, ref_date))
         return
 
-    # Назад к дневнику
     if data.startswith("back_"):
         date_str = data.replace("back_", "")
         answer_cb(cb_id)
@@ -456,11 +453,6 @@ def handle_callback(cb):
     if data == "menu_profile":
         answer_cb(cb_id)
         send_message(chat_id, f"👤 Имя: {name}\n🎓 Класс: {grade_level}\n\nЧтобы изменить имя или класс, напиши /reset")
-        return
-
-    # Инфо о предмете
-    if data.startswith("subj_"):
-        answer_cb(cb_id)
         return
 
     answer_cb(cb_id)
@@ -637,7 +629,7 @@ threading.Thread(target=run_health_server, daemon=True).start()
 # ==========================================
 # ЗАПУСК БОТА
 # ==========================================
-print("🚀 Трекер учёбы (Электронный дневник v2) запущен...")
+print("🚀 Трекер учёбы (Электронный дневник v3) запущен...")
 last_update_id = 0
 
 while True:
