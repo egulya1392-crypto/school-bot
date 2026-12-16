@@ -14,6 +14,9 @@ ssl._create_default_https_context = ssl._create_unverified_context
 TOKEN = os.environ.get("TOKEN", "ВСТАВЬ_ТОКЕН_ЗДЕСЬ")
 API_URL = f"https://api.telegram.org/bot{TOKEN}/"
 
+# ==========================================
+# БАЗА ДАННЫХ
+# ==========================================
 conn = sqlite3.connect("school_tracker.db", check_same_thread=False)
 cursor = conn.cursor()
 
@@ -37,6 +40,9 @@ CREATE TABLE IF NOT EXISTS grades (
 """)
 conn.commit()
 
+# ==========================================
+# ПРЕДМЕТЫ ПО КЛАССАМ (3–11)
+# ==========================================
 SUBJECTS_BY_GRADE = {
     3: ["Математика", "Русский язык", "Белорусский язык", "Литературное чтение",
         "Окружающий мир", "Английский язык", "Труд", "Музыка", "ИЗО", "Физкультура"],
@@ -93,6 +99,9 @@ def short_subject(name):
     }
     return repl.get(name, name[:10])
 
+# ==========================================
+# ЧЕТВЕРТИ И ДАТЫ
+# ==========================================
 def get_academic_year_start(d=None):
     if d is None:
         d = datetime.date.today()
@@ -127,6 +136,9 @@ def get_week_days(ref_date):
     monday = ref_date - datetime.timedelta(days=ref_date.weekday())
     return [monday + datetime.timedelta(days=i) for i in range(5)]
 
+# ==========================================
+# TELEGRAM API
+# ==========================================
 def api_call(method, data=None):
     url = API_URL + method
     if data is not None:
@@ -157,9 +169,9 @@ def get_profile(chat_id):
     return cursor.fetchone()
 
 # ==========================================
-# СЕТКА ДНЕВНИКА: ПО 3 ДНЯ НА ЭКРАН
+# СЕТКА ДНЕВНИКА: 3 ДНЯ НА ЭКРАН
 # ==========================================
-def diary_keyboard(chat_id, grade_level, ref_date):
+def diary_keyboard(chat_id, grade_level, ref_date, part_start=0):
     days = get_week_days(ref_date)
     subjects = SUBJECTS_BY_GRADE.get(grade_level, [])
     active_q, _ = date_to_quarter(ref_date)
@@ -183,23 +195,21 @@ def diary_keyboard(chat_id, grade_level, ref_date):
         {"text": "нед ➡", "callback_data": f"w_{next_date.isoformat()}"}
     ])
 
-    # Выбор половины недели (Пн-Ср / Чт-Пт)
+    # Переключатель дней: 3 дня / 2 дня
     rows.append([
         {"text": "📅 Пн–Ср", "callback_data": f"part_0_{ref_date.isoformat()}"},
         {"text": "📅 Чт–Пт", "callback_data": f"part_3_{ref_date.isoformat()}"}
     ])
 
-    # Берём только 3 дня для отображения (исходя из сохранённого state или первой половины)
-    # Для простоты: показываем дни с индекса part_start (0 или 3)
-    # part_start будем передавать через callback_data — тут по умолчанию 0
-    part_start = 0
     cur_days = days[part_start:part_start+3]
 
+    # Шапка с датами
     header = [{"text": "Предмет", "callback_data": "noop"}]
     for d in cur_days:
         header.append({"text": d.strftime("%d.%m"), "callback_data": "noop"})
     rows.append(header)
 
+    # Строки предметов
     for s_idx, subj in enumerate(subjects):
         row = [{"text": short_subject(subj), "callback_data": f"subj_{s_idx}"}]
         for d in cur_days:
@@ -216,7 +226,7 @@ def diary_keyboard(chat_id, grade_level, ref_date):
                     cell_text = str(int(avg_g))
                 else:
                     cell_text = f"{avg_g:.1f}"
-            row.append({"text": cell_text, "callback_data": f"cell_{s_idx}_{date_str}"})
+            row.append({"text": cell_text, "callback_data": f"cell_{s_idx}_{date_str}_{part_start}"})
         rows.append(row)
 
     rows.append([
@@ -226,14 +236,429 @@ def diary_keyboard(chat_id, grade_level, ref_date):
     ])
     return {"inline_keyboard": rows}
 
-def diary_text(name, grade_level, ref_date):
+def diary_text(name, grade_level, ref_date, part_start=0):
     days = get_week_days(ref_date)
     q, _ = date_to_quarter(ref_date)
     week_range = f"{days[0].strftime('%d.%m')} – {days[-1].strftime('%d.%m')}"
+    part_text = "Пн–Ср" if part_start == 0 else "Чт–Пт"
     return (
         f"📅 Электронный дневник\n"
         f"👤 {name} | 🎓 {grade_level} класс\n"
-        f"🗓 {q} четверть | Неделя: {week_range}\n"
+        f"🗓 {q} четверть | Неделя: {week_range} ({part_text})\n"
         f"📖 Рус.яз / Рус.лит / Бел.яз / Бел.лит\n\n"
         f"Нажми на клетку, чтобы поставить/удалить оценку."
     )
+
+# ==========================================
+# СТАТИСТИКА
+# ==========================================
+def get_week_key(d):
+    iso = d.isocalendar()
+    return (iso[0], iso[1])
+
+def get_month_key(d):
+    return (d.year, d.month)
+
+def get_quarter_key(d):
+    acad_year = get_academic_year_start(d)
+    q, _ = date_to_quarter(d)
+    return (acad_year, q)
+
+def prev_week_key(d):
+    return get_week_key(d - datetime.timedelta(days=7))
+
+def prev_month_key(d):
+    if d.month == 1:
+        return (d.year - 1, 12)
+    return (d.year, d.month - 1)
+
+def prev_quarter_key(d):
+    acad_year, q = get_quarter_key(d)
+    if q == 1:
+        return (acad_year - 1, 4)
+    return (acad_year, q - 1)
+
+def avg(grades_list):
+    if not grades_list:
+        return None
+    return sum(grades_list) / len(grades_list)
+
+def compare_text(curr, prev, label):
+    if curr is None:
+        return f"{label}: оценок пока нет"
+    if prev is None or prev == 0:
+        return f"{label}: {curr:.2f} (не с чем сравнить)"
+    diff_abs = curr - prev
+    diff_pct = (diff_abs / prev) * 100
+    sign = "+" if diff_abs >= 0 else ""
+    arrow = "📈" if diff_abs > 0 else ("📉" if diff_abs < 0 else "➖")
+    return f"{label}: {curr:.2f} ({arrow} {sign}{diff_abs:.2f} б. / {sign}{diff_pct:.1f}%)"
+
+def build_stats(chat_id):
+    cursor.execute("SELECT subject, grade, date FROM grades WHERE chat_id=?", (chat_id,))
+    rows = cursor.fetchall()
+    if not rows:
+        return "📭 Оценок пока нет. Открой /diary и поставь первую оценку!"
+
+    today = datetime.date.today()
+    def filter_by(key_func, target_key):
+        res = []
+        for _, g, d_str in rows:
+            d = datetime.date.fromisoformat(d_str)
+            if key_func(d) == target_key:
+                res.append(g)
+        return res
+
+    curr_w = avg(filter_by(get_week_key, get_week_key(today)))
+    prev_w = avg(filter_by(get_week_key, prev_week_key(today)))
+    curr_m = avg(filter_by(get_month_key, get_month_key(today)))
+    prev_m = avg(filter_by(get_month_key, prev_month_key(today)))
+    curr_q = avg(filter_by(get_quarter_key, get_quarter_key(today)))
+    prev_q = avg(filter_by(get_quarter_key, prev_quarter_key(today)))
+    overall = avg([g for _, g, _ in rows])
+
+    return (
+        f"📊 Твоя успеваемость\n"
+        f"Всего оценок: {len(rows)} | Общий средний: {overall:.2f}\n\n"
+        + compare_text(curr_w, prev_w, "Неделя") + "\n"
+        + compare_text(curr_m, prev_m, "Месяц") + "\n"
+        + compare_text(curr_q, prev_q, "Четверть")
+    )
+
+# ==========================================
+# ОБРАБОТКА КНОПОК
+# ==========================================
+def handle_callback(cb):
+    cb_id = cb["id"]
+    chat_id = str(cb["message"]["chat"]["id"])
+    message_id = cb["message"]["message_id"]
+    data = cb.get("data", "")
+
+    if data == "noop":
+        answer_cb(cb_id)
+        return
+
+    prof = get_profile(chat_id)
+    if not prof:
+        answer_cb(cb_id, "Сначала напиши /start")
+        return
+    name, grade_level, state = prof
+
+    if data.startswith("set_grade_"):
+        new_grade = int(data.replace("set_grade_", ""))
+        cursor.execute("UPDATE profiles SET grade=?, state='ready' WHERE chat_id=?", (new_grade, chat_id))
+        conn.commit()
+        answer_cb(cb_id, f"Класс {new_grade} сохранён!")
+        ref_date = datetime.date.today()
+        edit_message(chat_id, message_id,
+                     diary_text(name, new_grade, ref_date, 0),
+                     diary_keyboard(chat_id, new_grade, ref_date, 0))
+        return
+
+    if data.startswith("q_"):
+        q = int(data.replace("q_", ""))
+        answer_cb(cb_id, f"Открываю {q} четверть")
+        ref_date = get_default_date_for_quarter(q)
+        edit_message(chat_id, message_id,
+                     diary_text(name, grade_level, ref_date, 0),
+                     diary_keyboard(chat_id, grade_level, ref_date, 0))
+        return
+
+    if data.startswith("w_"):
+        new_ref = datetime.date.fromisoformat(data.replace("w_", ""))
+        answer_cb(cb_id)
+        edit_message(chat_id, message_id,
+                     diary_text(name, grade_level, new_ref, 0),
+                     diary_keyboard(chat_id, grade_level, new_ref, 0))
+        return
+
+    if data.startswith("part_"):
+        _, part_s, date_s = data.split("_")
+        part_start = int(part_s)
+        ref_date = datetime.date.fromisoformat(date_s)
+        answer_cb(cb_id)
+        edit_message(chat_id, message_id,
+                     diary_text(name, grade_level, ref_date, part_start),
+                     diary_keyboard(chat_id, grade_level, ref_date, part_start))
+        return
+
+    if data.startswith("cell_"):
+        parts = data.split("_")
+        s_idx = int(parts[1])
+        date_str = parts[2]
+        part_start = int(parts[3]) if len(parts) > 3 else 0
+        subjects = SUBJECTS_BY_GRADE.get(grade_level, [])
+        if s_idx >= len(subjects):
+            answer_cb(cb_id)
+            return
+        subj = subjects[s_idx]
+        d = datetime.date.fromisoformat(date_str)
+        date_disp = d.strftime("%d.%m")
+
+        rows = [
+            [{"text": str(i), "callback_data": f"setg_{s_idx}_{date_str}_{i}_{part_start}"} for i in range(1, 6)],
+            [{"text": str(i), "callback_data": f"setg_{s_idx}_{date_str}_{i}_{part_start}"} for i in range(6, 11)],
+            [{"text": "🗑 Очистить день", "callback_data": f"delcell_{s_idx}_{date_str}_{part_start}"}],
+            [{"text": "⬅ Назад к дневнику", "callback_data": f"back_{date_str}_{part_start}"}]
+        ]
+        answer_cb(cb_id)
+        text = f"✏️ Предмет: {subj}\n📅 Дата: {date_disp}\nВыбери оценку:"
+        edit_message(chat_id, message_id, text, {"inline_keyboard": rows})
+        return
+
+    if data.startswith("setg_"):
+        parts = data.split("_")
+        s_idx = int(parts[1])
+        date_str = parts[2]
+        val = int(parts[3])
+        part_start = int(parts[4]) if len(parts) > 4 else 0
+        subjects = SUBJECTS_BY_GRADE.get(grade_level, [])
+        subj = subjects[s_idx]
+        cursor.execute(
+            "INSERT INTO grades (chat_id, subject, grade, date) VALUES (?, ?, ?, ?)",
+            (chat_id, subj, val, date_str)
+        )
+        conn.commit()
+        answer_cb(cb_id, f"Оценка {val} поставлена!")
+        ref_date = datetime.date.fromisoformat(date_str)
+        edit_message(chat_id, message_id,
+                     diary_text(name, grade_level, ref_date, part_start),
+                     diary_keyboard(chat_id, grade_level, ref_date, part_start))
+        return
+
+    if data.startswith("delcell_"):
+        parts = data.split("_")
+        s_idx = int(parts[1])
+        date_str = parts[2]
+        part_start = int(parts[3]) if len(parts) > 3 else 0
+        subjects = SUBJECTS_BY_GRADE.get(grade_level, [])
+        subj = subjects[s_idx]
+        cursor.execute("DELETE FROM grades WHERE chat_id=? AND subject=? AND date=?", (chat_id, subj, date_str))
+        conn.commit()
+        answer_cb(cb_id, "Очищено!")
+        ref_date = datetime.date.fromisoformat(date_str)
+        edit_message(chat_id, message_id,
+                     diary_text(name, grade_level, ref_date, part_start),
+                     diary_keyboard(chat_id, grade_level, ref_date, part_start))
+        return
+
+    if data.startswith("back_"):
+        parts = data.split("_")
+        date_str = parts[1]
+        part_start = int(parts[2]) if len(parts) > 2 else 0
+        answer_cb(cb_id)
+        ref_date = datetime.date.fromisoformat(date_str)
+        edit_message(chat_id, message_id,
+                     diary_text(name, grade_level, ref_date, part_start),
+                     diary_keyboard(chat_id, grade_level, ref_date, part_start))
+        return
+
+    if data == "menu_stats":
+        answer_cb(cb_id)
+        send_message(chat_id, build_stats(chat_id))
+        return
+
+    if data == "menu_subjects":
+        answer_cb(cb_id)
+        cursor.execute("SELECT subject, AVG(grade), COUNT(*) FROM grades WHERE chat_id=? GROUP BY subject ORDER BY subject", (chat_id,))
+        rows = cursor.fetchall()
+        if not rows:
+            send_message(chat_id, "📭 Оценок пока нет.")
+            return
+        ans = "📚 Средний балл по предметам:\n\n"
+        for subj, avg_g, cnt in rows:
+            ans += f"• {subj}: {avg_g:.2f} (оценок: {cnt})\n"
+        send_message(chat_id, ans)
+        return
+
+    if data == "menu_profile":
+        answer_cb(cb_id)
+        send_message(chat_id, f"👤 Имя: {name}\n🎓 Класс: {grade_level}\n\nЧтобы изменить имя или класс, напиши /reset")
+        return
+
+    answer_cb(cb_id)
+
+# ==========================================
+# ОБРАБОТКА СООБЩЕНИЙ
+# ==========================================
+def handle_message(msg):
+    chat_id = str(msg["chat"]["id"])
+    text = msg.get("text", "").strip()
+    if not text:
+        return
+
+    prof = get_profile(chat_id)
+
+    if text == "/start":
+        cursor.execute("DELETE FROM profiles WHERE chat_id=?", (chat_id,))
+        conn.commit()
+        cursor.execute("INSERT INTO profiles (chat_id, name, grade, state) VALUES (?, '', 0, 'waiting_name')", (chat_id,))
+        conn.commit()
+        send_message(chat_id, "👋 Привет! Давай познакомимся.\nКак тебя зовут?")
+        return
+
+    if text == "/help":
+        send_message(chat_id,
+            "📚 Трекер учёбы\n\n"
+            "/diary — электронный дневник (сетка оценок)\n"
+            "/stats — статистика и сравнение\n"
+            "/subjects — средний балл по предметам\n"
+            "/last — последние 5 оценок\n"
+            "/undo — удалить последнюю оценку\n"
+            "/reset — заново указать имя и класс"
+        )
+        return
+
+    if text == "/reset":
+        cursor.execute("UPDATE profiles SET state='waiting_name' WHERE chat_id=?", (chat_id,))
+        conn.commit()
+        send_message(chat_id, "Хорошо, давай заново. Как тебя зовут?")
+        return
+
+    if prof is None or prof[2] == 'waiting_name':
+        name = text[:30]
+        cursor.execute("""
+            INSERT INTO profiles (chat_id, name, grade, state) VALUES (?, ?, 0, 'waiting_grade')
+            ON CONFLICT(chat_id) DO UPDATE SET name=?, state='waiting_grade'
+        """, (chat_id, name, name))
+        conn.commit()
+        send_message(chat_id, f"Приятно познакомиться, {name}! В каком ты классе?")
+        show_grade_buttons(chat_id)
+        return
+
+    if prof[2] == 'waiting_grade':
+        show_grade_buttons(chat_id)
+        return
+
+    name, grade_level, state = prof
+
+    if text == "/diary":
+        ref_date = datetime.date.today()
+        send_message(chat_id,
+                     diary_text(name, grade_level, ref_date, 0),
+                     diary_keyboard(chat_id, grade_level, ref_date, 0))
+        return
+
+    if text == "/stats":
+        send_message(chat_id, build_stats(chat_id))
+        return
+
+    if text == "/subjects":
+        cursor.execute("SELECT subject, AVG(grade), COUNT(*) FROM grades WHERE chat_id=? GROUP BY subject ORDER BY subject", (chat_id,))
+        rows = cursor.fetchall()
+        if not rows:
+            send_message(chat_id, "📭 Оценок пока нет.")
+            return
+        ans = "📚 Средний балл по предметам:\n\n"
+        for subj, avg_g, cnt in rows:
+            ans += f"• {subj}: {avg_g:.2f} (оценок: {cnt})\n"
+        send_message(chat_id, ans)
+        return
+
+    if text == "/last":
+        cursor.execute("SELECT id, subject, grade, date FROM grades WHERE chat_id=? ORDER BY id DESC LIMIT 5", (chat_id,))
+        rows = cursor.fetchall()
+        if not rows:
+            send_message(chat_id, "📭 Оценок пока нет.")
+            return
+        ans = "🕒 Последние 5 оценок:\n\n"
+        for gid, subj, g, d in rows:
+            ans += f"#{gid} {subj}: {g} ({d})\n"
+        send_message(chat_id, ans)
+        return
+
+    if text == "/undo":
+        cursor.execute("SELECT id, subject, grade FROM grades WHERE chat_id=? ORDER BY id DESC LIMIT 1", (chat_id,))
+        row = cursor.fetchone()
+        if not row:
+            send_message(chat_id, "Нечего удалять.")
+            return
+        gid, subj, g = row
+        cursor.execute("DELETE FROM grades WHERE id=?", (gid,))
+        conn.commit()
+        send_message(chat_id, f"🗑 Удалена последняя оценка: {subj} — {g}")
+        return
+
+    if text.startswith("/add"):
+        parts = text.split()
+        if len(parts) < 3:
+            send_message(chat_id, "Для сетки нажми /diary.\nИли текстом: /add Алгебра 9\nДля двух слов: /add Русский_язык 10")
+            return
+        subject = parts[1].replace("_", " ").capitalize()
+        try:
+            grade = float(parts[2].replace(",", "."))
+            if grade < 1 or grade > 10:
+                send_message(chat_id, "❌ Оценка должна быть от 1 до 10.")
+                return
+        except ValueError:
+            send_message(chat_id, "❌ Оценка должна быть числом (например, 9 или 8.5).")
+            return
+        if len(parts) >= 4:
+            try:
+                datetime.date.fromisoformat(parts[3])
+                date_str = parts[3]
+            except ValueError:
+                send_message(chat_id, "❌ Дата должна быть в формате ГГГГ-ММ-ДД.")
+                return
+        else:
+            date_str = datetime.date.today().isoformat()
+        cursor.execute("INSERT INTO grades (chat_id, subject, grade, date) VALUES (?, ?, ?, ?)",
+                       (chat_id, subject, grade, date_str))
+        conn.commit()
+        send_message(chat_id, f"✅ Добавлено: {subject} — {grade} ({date_str})")
+        return
+
+    send_message(chat_id, "Не понял команду. Напиши /diary или /help.")
+
+def show_grade_buttons(chat_id):
+    rows = []
+    row = []
+    for g in range(3, 12):
+        row.append({"text": str(g), "callback_data": f"set_grade_{g}"})
+        if len(row) == 5:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    send_message(chat_id, "Выбери свой класс:", {"inline_keyboard": rows})
+
+# ==========================================
+# ФОНОВЫЙ HTTP-СЕРВЕР ДЛЯ RENDER
+# ==========================================
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Bot is running!")
+    def log_message(self, format, *args):
+        pass
+
+def run_health_server():
+    port = int(os.environ.get("PORT", 8080))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
+
+threading.Thread(target=run_health_server, daemon=True).start()
+
+# ==========================================
+# ЗАПУСК БОТА
+# ==========================================
+print("🚀 Трекер учёбы (Электронный дневник v4) запущен...")
+last_update_id = 0
+
+while True:
+    try:
+        res = api_call("getUpdates", {
+            "offset": last_update_id + 1,
+            "timeout": 30,
+            "allowed_updates": ["message", "callback_query"]
+        })
+        for update in res.get("result", []):
+            last_update_id = update["update_id"]
+            if "message" in update:
+                handle_message(update["message"])
+            elif "callback_query" in update:
+                handle_callback(update["callback_query"])
+    except Exception as e:
+        print("Ошибка:", e)
+        time.sleep(3)
