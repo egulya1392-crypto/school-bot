@@ -49,6 +49,15 @@ CREATE TABLE IF NOT EXISTS grades (
 )
 """)
 
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS goals (
+    chat_id TEXT,
+    subject TEXT,
+    target REAL,
+    PRIMARY KEY (chat_id, subject)
+)
+""")
+
 cursor.execute("PRAGMA table_info(grades)")
 cols = [r[1] for r in cursor.fetchall()]
 if "mark_type" not in cols:
@@ -115,6 +124,65 @@ def short_subject(name):
     return repl.get(name, name[:10])
 
 # ==========================================
+# НОРМАЛИЗАЦИЯ ПРЕДМЕТОВ ИЗ PDF
+# ==========================================
+def normalize_subject(s):
+    s = s.strip().rstrip('.')
+    s = re.sub(r'^\d+\.\s*', '', s)
+    low = s.lower()
+
+    mapping = {
+        "рус. яз": "Русский язык",
+        "русский язык": "Русский язык",
+        "рус. лит": "Русская литература",
+        "русская литература": "Русская литература",
+        "бел. яз": "Белорусский язык",
+        "белорусский язык": "Белорусский язык",
+        "бел. лит": "Белорусская литература",
+        "белорусская литература": "Белорусская литература",
+        "англ. яз": "Английский язык",
+        "английский язык": "Английский язык",
+        "матем": "Математика",
+        "математика": "Математика",
+        "информ": "Информатика",
+        "информатика": "Информатика",
+        "физ": "Физика",
+        "физика": "Физика",
+        "хим": "Химия",
+        "химия": "Химия",
+        "истор": "История",
+        "история": "История",
+        "геогр": "География",
+        "география": "География",
+        "биол": "Биология",
+        "биология": "Биология",
+        "физ-ра": "Физкультура",
+        "физкультура": "Физкультура",
+        "муз": "Музыка",
+        "музыка": "Музыка",
+        "труд": "Труд",
+        "изо": "ИЗО",
+        "лит": "Литература",
+        "литература": "Литература",
+        "астр": "Астрономия",
+        "астрономия": "Астрономия",
+    }
+    for key, val in mapping.items():
+        if low == key or low.startswith(key + " ") or low.startswith(key):
+            return val
+    return s.capitalize()
+
+def is_garbage_subject(s):
+    if not s or not s.strip():
+        return True
+    low = s.strip().lower()
+    if low.startswith("стр") or "стр." in low:
+        return True
+    if low in ("с", "стр", "англ", "бел", "информ", "матем", "рус", "физ"):
+        return True
+    return False
+
+# ==========================================
 # ЧЕТВЕРТИ И ДАТЫ
 # ==========================================
 def get_academic_year_start(d=None):
@@ -166,7 +234,7 @@ def date_is_allowed(d):
     return s <= d <= e
 
 # ==========================================
-# ЦВЕТА
+# ЦВЕТА И ФОРМАТ
 # ==========================================
 def grade_color(avg_val):
     if avg_val >= 8:
@@ -213,13 +281,8 @@ def get_profile(chat_id):
     return cursor.fetchone()
 
 # ==========================================
-# ПАРСИНГ PDF-ДНЕВНИКА
+# ПАРСИНГ PDF
 # ==========================================
-def normalize_subject(s):
-    s = s.strip().rstrip('.')
-    s = re.sub(r'^\d+\.\s*', '', s)
-    return s
-
 def parse_pdf_diary(file_bytes):
     if pdfplumber is None:
         return None, "Библиотека pdfplumber не установлена."
@@ -235,23 +298,21 @@ def parse_pdf_diary(file_bytes):
     current_date = None
 
     for line in lines:
-        # Ищем дату вида "Понедельник, 14" или "Вторник, 15"
         m = re.search(r'([А-Яа-я]+),\s*(\d{1,2})', line)
         if m and any(day in m.group(1) for day in ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница"]):
             day_num = int(m.group(2))
             now = datetime.date.today()
-            year = now.year
-            month = now.month
             try:
-                current_date = datetime.date(year, month, day_num)
+                current_date = datetime.date(now.year, now.month, day_num)
             except ValueError:
                 current_date = None
             continue
 
-        # Ищем строку с предметом и оценкой в конце
         m2 = re.match(r'^\d*\.?\s*([А-Яа-я\.\s]+?)\s+.*?\s(\d{1,2}|З|НЗ)\s*$', line)
         if m2 and current_date:
             subj_raw = normalize_subject(m2.group(1))
+            if is_garbage_subject(subj_raw):
+                continue
             mark_raw = m2.group(2)
             if mark_raw in ("З", "НЗ"):
                 mark_type = 'pass' if mark_raw == "З" else 'fail'
@@ -441,6 +502,50 @@ def build_stats(chat_id):
         + compare_text(curr_m, prev_m, "Месяц") + "\n"
         + compare_text(curr_q, prev_q, "Четверть")
     )
+
+# ==========================================
+# ЦЕЛИ И РАСЧЁТ ИТОГОВОЙ
+# ==========================================
+def set_goal(chat_id, subject, target):
+    cursor.execute("""
+        INSERT INTO goals (chat_id, subject, target) VALUES (?, ?, ?)
+        ON CONFLICT(chat_id, subject) DO UPDATE SET target=?
+    """, (chat_id, subject, target, target))
+    conn.commit()
+
+def build_goals(chat_id, grade_level):
+    subjects = SUBJECTS_BY_GRADE.get(grade_level, [])
+    cursor.execute("SELECT subject, target FROM goals WHERE chat_id=?", (chat_id,))
+    goals = dict(cursor.fetchall())
+    if not goals:
+        return "🎯 Целей пока нет. Задай так: /goal Математика 9"
+
+    today = datetime.date.today()
+    acad = get_academic_year_start(today)
+    q, _ = date_to_quarter(today)
+    qs, qe = quarter_bounds(q, acad)
+
+    lines = [f"🎯 Цели на {q} четверть:", ""]
+    for subj, target in goals.items():
+        cursor.execute(
+            "SELECT grade FROM grades WHERE chat_id=? AND subject=? AND mark_type='grade' AND grade IS NOT NULL AND date>=? AND date<=?",
+            (chat_id, subj, qs.isoformat(), qe.isoformat())
+        )
+        gs = [r[0] for r in cursor.fetchall()]
+        if not gs:
+            lines.append(f"• {subj}: цель {target}, оценок в четверти пока нет")
+            continue
+        cur_avg = sum(gs) / len(gs)
+        n = len(gs)
+        needed = target * (n + 1) - sum(gs)
+        color = grade_color(cur_avg)
+        if needed > 10:
+            lines.append(f"• {subj}: сейчас {color} {cur_avg:.2f}, цель {target}. Нужно ещё несколько оценок.")
+        elif needed < 1:
+            lines.append(f"• {subj}: сейчас {color} {cur_avg:.2f}, цель {target} уже достигнута! 🎉")
+        else:
+            lines.append(f"• {subj}: сейчас {color} {cur_avg:.2f}, цель {target}. Получи {needed:.1f} и выйдешь на цель.")
+    return "\n".join(lines)
 
 # ==========================================
 # ПОСЛЕДНЯЯ СТРАНИЦА ЧЕТВЕРТИ
@@ -825,7 +930,6 @@ def handle_message(msg):
     chat_id = str(msg["chat"]["id"])
     text = msg.get("text", "").strip()
 
-    # Если пришёл документ (PDF)
     if "document" in msg:
         doc = msg["document"]
         if doc.get("mime_type") == "application/pdf" or doc.get("file_name", "").lower().endswith(".pdf"):
@@ -841,8 +945,7 @@ def handle_message(msg):
                     return
                 count = 0
                 for subj_raw, val, date_str, mark_type in results:
-                    # Пробуем сопоставить предмет с нашим списком
-                    subj = subj_raw.capitalize()
+                    subj = subj_raw
                     cursor.execute(
                         "INSERT INTO grades (chat_id, subject, grade, date, mark_type) VALUES (?, ?, ?, ?, ?)",
                         (chat_id, subj, val, date_str, mark_type)
@@ -877,7 +980,10 @@ def handle_message(msg):
             "/subjects — средний балл по предметам\n"
             "/last — последние 5 записей\n"
             "/undo — удалить последнюю запись\n"
-            "/reset — заново указать имя и класс\n\n"
+            "/reset — заново указать имя и класс\n"
+            "/goal Предмет Оценка — поставить цель\n"
+            "/goals — цели и расчёт итоговой\n"
+            "/cleanup — удалить мусор из базы\n\n"
             "📄 Или просто пришли PDF дневника — бот сам перенесёт оценки."
         )
         return
@@ -886,6 +992,47 @@ def handle_message(msg):
         cursor.execute("UPDATE profiles SET state='waiting_name' WHERE chat_id=?", (chat_id,))
         conn.commit()
         send_message(chat_id, "Хорошо, давай заново. Как тебя зовут?")
+        return
+
+    if text == "/cleanup":
+        cursor.execute("""
+            DELETE FROM grades
+            WHERE chat_id=? AND (
+                subject = '' OR
+                subject LIKE 'Стр%' OR
+                subject LIKE 'стр%' OR
+                subject IN ('Англ','Бел','Информ','Матем','Рус','Физ','С')
+            )
+        """, (chat_id,))
+        removed = cursor.rowcount
+        conn.commit()
+        send_message(chat_id, f"🧹 Удалено мусорных записей: {removed}")
+        return
+
+    if text.startswith("/goal"):
+        parts = text.split()
+        if len(parts) < 3:
+            send_message(chat_id, "Напиши так: /goal Математика 9")
+            return
+        subj = " ".join(parts[1:-1]).capitalize()
+        try:
+            target = float(parts[-1].replace(",", "."))
+            if target < 1 or target > 10:
+                send_message(chat_id, "❌ Цель должна быть от 1 до 10.")
+                return
+        except ValueError:
+            send_message(chat_id, "❌ Цель должна быть числом (например, 9 или 8.5).")
+            return
+        set_goal(chat_id, subj, target)
+        send_message(chat_id, f"🎯 Цель по «{subj}»: {target}")
+        return
+
+    if text == "/goals":
+        if prof is None:
+            send_message(chat_id, "Сначала напиши /start")
+            return
+        name, grade_level, state = prof
+        send_message(chat_id, build_goals(chat_id, grade_level))
         return
 
     if prof is None or prof[2] == 'waiting_name':
@@ -1050,7 +1197,7 @@ threading.Thread(target=self_ping, daemon=True).start()
 # ==========================================
 # ЗАПУСК БОТА
 # ==========================================
-print("🚀 Трекер учёбы (Электронный дневник v8 — PDF) запущен...")
+print("🚀 Трекер учёбы (Электронный дневник v9 — cleanup/goals) запущен...")
 last_update_id = 0
 
 while True:
