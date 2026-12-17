@@ -7,12 +7,21 @@ import time
 import ssl
 import os
 import threading
+import re
+import io
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import requests
+
+try:
+    import pdfplumber
+except ImportError:
+    pdfplumber = None
 
 ssl._create_default_https_context = ssl._create_unverified_context
 
 TOKEN = os.environ.get("TOKEN", "ВСТАВЬ_ТОКЕН_ЗДЕСЬ")
 API_URL = f"https://api.telegram.org/bot{TOKEN}/"
+FILE_URL = f"https://api.telegram.org/file/bot{TOKEN}/"
 
 # ==========================================
 # БАЗА ДАННЫХ
@@ -47,7 +56,7 @@ if "mark_type" not in cols:
 conn.commit()
 
 # ==========================================
-# ПРЕДМЕТЫ ПО КЛАССАМ (3–11)
+# ПРЕДМЕТЫ ПО КЛАССАМ
 # ==========================================
 SUBJECTS_BY_GRADE = {
     3: ["Математика", "Русский язык", "Белорусский язык", "Литературное чтение",
@@ -204,6 +213,59 @@ def get_profile(chat_id):
     return cursor.fetchone()
 
 # ==========================================
+# ПАРСИНГ PDF-ДНЕВНИКА
+# ==========================================
+def normalize_subject(s):
+    s = s.strip().rstrip('.')
+    s = re.sub(r'^\d+\.\s*', '', s)
+    return s
+
+def parse_pdf_diary(file_bytes):
+    if pdfplumber is None:
+        return None, "Библиотека pdfplumber не установлена."
+
+    results = []
+    try:
+        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+            full_text = "\n".join((page.extract_text() or "") for page in pdf.pages)
+    except Exception as e:
+        return None, f"Ошибка чтения PDF: {e}"
+
+    lines = [l.strip() for l in full_text.split("\n") if l.strip()]
+    current_date = None
+
+    for line in lines:
+        # Ищем дату вида "Понедельник, 14" или "Вторник, 15"
+        m = re.search(r'([А-Яа-я]+),\s*(\d{1,2})', line)
+        if m and any(day in m.group(1) for day in ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница"]):
+            day_num = int(m.group(2))
+            now = datetime.date.today()
+            year = now.year
+            month = now.month
+            try:
+                current_date = datetime.date(year, month, day_num)
+            except ValueError:
+                current_date = None
+            continue
+
+        # Ищем строку с предметом и оценкой в конце
+        m2 = re.match(r'^\d*\.?\s*([А-Яа-я\.\s]+?)\s+.*?\s(\d{1,2}|З|НЗ)\s*$', line)
+        if m2 and current_date:
+            subj_raw = normalize_subject(m2.group(1))
+            mark_raw = m2.group(2)
+            if mark_raw in ("З", "НЗ"):
+                mark_type = 'pass' if mark_raw == "З" else 'fail'
+                results.append((subj_raw, None, current_date.isoformat(), mark_type))
+            else:
+                val = float(mark_raw)
+                if 1 <= val <= 10:
+                    results.append((subj_raw, val, current_date.isoformat(), 'grade'))
+
+    if not results:
+        return None, "Не удалось найти оценки в PDF."
+    return results, None
+
+# ==========================================
 # ОТОБРАЖЕНИЕ КЛЕТКИ
 # ==========================================
 def cell_display(chat_id, subj, date_str):
@@ -299,7 +361,8 @@ def diary_text(name, grade_level, ref_date, part_start=0):
         f"🗓 {q} четверть | Неделя: {week_range} ({part_text})\n"
         f"🎨 🟢 8–10 | 🟡 6–7 | 🔵 4–5 | 🟣 1–3\n"
         f"📖 Рус.яз / Рус.лит / Бел.яз / Бел.лит\n\n"
-        f"Нажми на клетку, чтобы поставить/удалить оценку."
+        f"Нажми на клетку, чтобы поставить/удалить оценку.\n"
+        f"Или пришли PDF дневника — бот сам перенесёт оценки!"
     )
 
 # ==========================================
@@ -761,6 +824,38 @@ def handle_callback(cb):
 def handle_message(msg):
     chat_id = str(msg["chat"]["id"])
     text = msg.get("text", "").strip()
+
+    # Если пришёл документ (PDF)
+    if "document" in msg:
+        doc = msg["document"]
+        if doc.get("mime_type") == "application/pdf" or doc.get("file_name", "").lower().endswith(".pdf"):
+            send_message(chat_id, "📄 Читаю PDF и переношу оценки...")
+            try:
+                file_id = doc["file_id"]
+                file_info = api_call("getFile", {"file_id": file_id})
+                file_path = file_info["result"]["file_path"]
+                file_bytes = requests.get(FILE_URL + file_path, timeout=30).content
+                results, err = parse_pdf_diary(file_bytes)
+                if err:
+                    send_message(chat_id, f"❌ {err}")
+                    return
+                count = 0
+                for subj_raw, val, date_str, mark_type in results:
+                    # Пробуем сопоставить предмет с нашим списком
+                    subj = subj_raw.capitalize()
+                    cursor.execute(
+                        "INSERT INTO grades (chat_id, subject, grade, date, mark_type) VALUES (?, ?, ?, ?, ?)",
+                        (chat_id, subj, val, date_str, mark_type)
+                    )
+                    count += 1
+                conn.commit()
+                send_message(chat_id, f"✅ Перенесено оценок из PDF: {count}")
+            except Exception as e:
+                send_message(chat_id, f"❌ Ошибка при обработке PDF: {e}")
+        else:
+            send_message(chat_id, "Пожалуйста, пришли PDF-файл дневника.")
+        return
+
     if not text:
         return
 
@@ -782,7 +877,8 @@ def handle_message(msg):
             "/subjects — средний балл по предметам\n"
             "/last — последние 5 записей\n"
             "/undo — удалить последнюю запись\n"
-            "/reset — заново указать имя и класс"
+            "/reset — заново указать имя и класс\n\n"
+            "📄 Или просто пришли PDF дневника — бот сам перенесёт оценки."
         )
         return
 
@@ -934,7 +1030,7 @@ def run_health_server():
 threading.Thread(target=run_health_server, daemon=True).start()
 
 # ==========================================
-# САМОПИНГ ДЛЯ RENDER (ЧТОБЫ НЕ ЗАСЫПАЛ)
+# САМОПИНГ ДЛЯ RENDER
 # ==========================================
 def self_ping():
     app_url = os.environ.get("RENDER_EXTERNAL_URL")
@@ -954,7 +1050,7 @@ threading.Thread(target=self_ping, daemon=True).start()
 # ==========================================
 # ЗАПУСК БОТА
 # ==========================================
-print("🚀 Трекер учёбы (Электронный дневник v6) запущен...")
+print("🚀 Трекер учёбы (Электронный дневник v8 — PDF) запущен...")
 last_update_id = 0
 
 while True:
