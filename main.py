@@ -40,7 +40,6 @@ CREATE TABLE IF NOT EXISTS grades (
 )
 """)
 
-# Миграция: добавить колонку mark_type, если старая таблица без неё
 cursor.execute("PRAGMA table_info(grades)")
 cols = [r[1] for r in cursor.fetchall()]
 if "mark_type" not in cols:
@@ -158,7 +157,7 @@ def date_is_allowed(d):
     return s <= d <= e
 
 # ==========================================
-# ЦВЕТА ОЦЕНОК
+# ЦВЕТА
 # ==========================================
 def grade_color(avg_val):
     if avg_val >= 8:
@@ -232,7 +231,7 @@ def cell_display(chat_id, subj, date_str):
     return " ".join(parts) if parts else "·"
 
 # ==========================================
-# СЕТКА ДНЕВНИКА (3 ДНЯ)
+# СЕТКА ДНЕВНИКА
 # ==========================================
 def diary_keyboard(chat_id, grade_level, ref_date, part_start=0):
     days = get_week_days(ref_date)
@@ -381,7 +380,7 @@ def build_stats(chat_id):
     )
 
 # ==========================================
-# ПОСЛЕДНЯЯ СТРАНИЦА ЧЕТВЕРТИ (ИТОГИ)
+# ПОСЛЕДНЯЯ СТРАНИЦА ЧЕТВЕРТИ
 # ==========================================
 def qfinal_menu(chat_id, grade_level, q):
     subjects = SUBJECTS_BY_GRADE.get(grade_level, [])
@@ -491,7 +490,6 @@ def handle_callback(cb):
                      diary_keyboard(chat_id, grade_level, ref_date, part_start))
         return
 
-    # Итоги четверти
     if data.startswith("qfinal_menu_"):
         q = int(data.replace("qfinal_menu_", ""))
         answer_cb(cb_id)
@@ -599,7 +597,6 @@ def handle_callback(cb):
                      qfinal_menu(chat_id, grade_level, q))
         return
 
-    # Обычная клетка
     if data.startswith("cell_"):
         parts = data.split("_")
         s_idx = int(parts[1])
@@ -756,10 +753,6 @@ def handle_callback(cb):
         send_message(chat_id, f"👤 Имя: {name}\n🎓 Класс: {grade_level}\n\nЧтобы изменить имя или класс, напиши /reset")
         return
 
-    if data.startswith("subj_"):
-        answer_cb(cb_id)
-        return
-
     answer_cb(cb_id)
 
 # ==========================================
@@ -787,8 +780,8 @@ def handle_message(msg):
             "/diary — электронный дневник\n"
             "/stats — статистика и сравнение\n"
             "/subjects — средний балл по предметам\n"
-            "/last — последние 5 оценок\n"
-            "/undo — удалить последнюю оценку\n"
+            "/last — последние 5 записей\n"
+            "/undo — удалить последнюю запись\n"
             "/reset — заново указать имя и класс"
         )
         return
@@ -941,24 +934,45 @@ def run_health_server():
 threading.Thread(target=run_health_server, daemon=True).start()
 
 # ==========================================
+# САМОПИНГ ДЛЯ RENDER (ЧТОБЫ НЕ ЗАСЫПАЛ)
+# ==========================================
+def self_ping():
+    app_url = os.environ.get("RENDER_EXTERNAL_URL")
+    if not app_url:
+        print("RENDER_EXTERNAL_URL не задан — самопинг отключён.")
+        return
+    while True:
+        try:
+            with urllib.request.urlopen(app_url, timeout=10) as resp:
+                print(f"🔄 Самопинг: {resp.status}")
+        except Exception as e:
+            print(f"⚠️ Самопинг не удался: {e}")
+        time.sleep(600)
+
+threading.Thread(target=self_ping, daemon=True).start()
+
+# ==========================================
 # ЗАПУСК БОТА
 # ==========================================
-print("🚀 Трекер учёбы (Электронный дневник v5) запущен...")
+print("🚀 Трекер учёбы (Электронный дневник v6) запущен...")
 last_update_id = 0
 
 while True:
     try:
         res = api_call("getUpdates", {
             "offset": last_update_id + 1,
-            "timeout": 30,
+            "timeout": 25,
             "allowed_updates": ["message", "callback_query"]
         })
         for update in res.get("result", []):
             last_update_id = update["update_id"]
-            if "message" in update:
-                handle_message(update["message"])
-            elif "callback_query" in update:
-                handle_callback(update["callback_query"])
+            try:
+                if "message" in update:
+                    handle_message(update["message"])
+                elif "callback_query" in update:
+                    handle_callback(update["callback_query"])
+            except Exception as e:
+                print("Ошибка обработки update:", e)
     except Exception as e:
-        print("Ошибка:", e)
+        print("Ошибка getUpdates:", e)
         time.sleep(3)
